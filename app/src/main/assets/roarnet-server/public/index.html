@@ -4728,7 +4728,30 @@ rnRenderCoins();
     'الخطة المحاسبية: 50% لمالك المشروع، و50% للمشاركين، من صافي الإيرادات المؤكدة والقابلة للتوزيع، بعد التحقق من الإيرادات واحتساب التكاليف وفق الاتفاق المعتمد.':'会计方案：经确认且可分配的净收入中，项目所有者获得 50%，参与者获得 50%；收入核实及成本核算须按照已批准的协议进行。',
   });
 
-  const textState = new WeakMap();
+
+// ROARNET_TRAFFIC_EARNINGS_TRANSLATIONS_V1
+Object.assign(dictionaries.en, {
+  "إجمالي الترافيك": "Total Traffic",
+  "إجمالي الأرباح": "Confirmed Earnings"
+});
+Object.assign(dictionaries.es, {
+  "إجمالي الترافيك": "Tráfico total",
+  "إجمالي الأرباح": "Ganancias confirmadas"
+});
+Object.assign(dictionaries.hi, {
+  "إجمالي الترافيك": "कुल ट्रैफ़िक",
+  "إجمالي الأرباح": "पुष्ट कमाई"
+});
+Object.assign(dictionaries.ru, {
+  "إجمالي الترافيك": "Общий трафик",
+  "إجمالي الأرباح": "Подтверждённый доход"
+});
+Object.assign(dictionaries["zh-CN"], {
+  "إجمالي الترافيك": "总流量",
+  "إجمالي الأرباح": "已确认收入"
+});
+
+const textState = new WeakMap();
   const attrState = new WeakMap();
   let translating = false;
 
