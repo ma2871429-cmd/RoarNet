@@ -1,0 +1,43 @@
+name: RoarNet Linux Client
+
+on:
+  push:
+    paths:
+      - 'clients/linux/**'
+      - '.github/workflows/linux-client.yml'
+  pull_request:
+    paths:
+      - 'clients/linux/**'
+      - '.github/workflows/linux-client.yml'
+  workflow_dispatch:
+
+jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax checks
+        working-directory: clients/linux
+        run: npm run check
+
+      - name: Security tests
+        working-directory: clients/linux
+        run: npm test
+
+      - name: Verify Linux platform detection
+        working-directory: clients/linux
+        run: |
+          node --input-type=module -e "
+            import { detectPlatform } from './src/platform.js';
+            const p = await detectPlatform();
+            console.log(p);
+            if (process.platform !== 'linux') process.exit(1);
+            if (!p.distribution || !p.architecture) process.exit(1);
+          "

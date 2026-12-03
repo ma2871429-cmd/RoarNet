@@ -29,7 +29,7 @@
         </activity>
         <service android:name=".RelayAgentService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="dataSync" />
         <service android:name=".RoarService" android:exported="false" android:foregroundServiceType="dataSync" />
-    
+
 
     </application>
 </manifest>
