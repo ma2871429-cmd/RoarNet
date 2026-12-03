@@ -27,6 +27,10 @@ jobs:
         working-directory: clients/linux
         run: npm run check
 
+      - name: Security tests
+        working-directory: clients/linux
+        run: npm test
+
       - name: Verify Linux platform detection
         working-directory: clients/linux
         run: |

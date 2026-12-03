@@ -5,11 +5,12 @@ import { mkdir, readFile, writeFile, chmod } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { detectPlatform } from './platform.js';
+import { secureServiceUrl } from './security.js';
 
-const API_URL = (
-  process.env.ROARNET_API_URL ||
-  'http://127.0.0.1:3180'
-).replace(/\/+$/, '');
+const API_URL = secureServiceUrl(
+  process.env.ROARNET_API_URL || 'http://127.0.0.1:3180',
+  'RoarNet API URL'
+);
 
 const CONFIG_DIR = path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
@@ -132,11 +133,10 @@ async function refreshSupabaseSession() {
     throw new Error('Supabase session cannot be refreshed. Please log in again.');
   }
 
-  const supabaseUrl = (
-    session.supabaseUrl ||
-    process.env.ROARNET_SUPABASE_URL ||
-    ''
-  ).replace(/\/+$/, '');
+  const supabaseUrl = secureServiceUrl(
+    session.supabaseUrl || process.env.ROARNET_SUPABASE_URL || '',
+    'Supabase URL'
+  );
 
   const anonKey =
     session.anonKey ||
@@ -255,10 +255,11 @@ async function loginLegacy() {
 }
 
 async function loginSupabase() {
-  const supabaseUrl = (
+  const supabaseUrl = secureServiceUrl(
     process.env.ROARNET_SUPABASE_URL ||
-    await rl.question('Supabase URL: ')
-  ).replace(/\/+$/, '');
+      await rl.question('Supabase URL: '),
+    'Supabase URL'
+  );
 
   const anonKey = process.env.ROARNET_SUPABASE_ANON_KEY ||
     await rl.question('Supabase publishable/anon key: ');
@@ -363,11 +364,15 @@ async function logout() {
   }
 
   if (current?.provider === 'supabase' && current.token) {
-    const supabaseUrl = (
-      current.supabaseUrl ||
-      process.env.ROARNET_SUPABASE_URL ||
-      ''
-    ).replace(/\/+$/, '');
+    let supabaseUrl = '';
+    try {
+      supabaseUrl = secureServiceUrl(
+        current.supabaseUrl || process.env.ROARNET_SUPABASE_URL || '',
+        'Supabase URL'
+      );
+    } catch (error) {
+      console.error('Supabase logout URL rejected:', error.message);
+    }
 
     const anonKey =
       current.anonKey ||
@@ -412,10 +417,17 @@ async function logout() {
 }
 
 async function gatewayStatus() {
-  const gateway = (
-    process.env.ROARNET_GATEWAY_URL ||
-    'http://127.0.0.1:3182'
-  ).replace(/\/+$/, '');
+  let gateway;
+
+  try {
+    gateway = secureServiceUrl(
+      process.env.ROARNET_GATEWAY_URL || 'http://127.0.0.1:3182',
+      'RoarNet Gateway URL'
+    );
+  } catch (error) {
+    console.error('Gateway URL rejected:', error.message);
+    return;
+  }
 
   try {
     const response = await fetch(`${gateway}/health`, {
