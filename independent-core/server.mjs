@@ -422,6 +422,22 @@ function verifyParticipantPassword(password, stored) {
 }
 
 async function participantFor(req) {
+  const supplied = bearer(req);
+  if (!supplied) return null;
+
+  // Accept valid legacy RoarNet sessions before checking Supabase.
+  const legacyParticipant = db.prepare(`
+    SELECT p.id, p.label, p.login_id
+    FROM participant_sessions s
+    JOIN participants p ON p.id = s.participant_id
+    WHERE s.token_hash = ?
+      AND s.revoked_at IS NULL
+      AND s.expires_at > ?
+      AND p.status = 'active'
+  `).get(hash(supplied), now());
+
+  if (legacyParticipant) return legacyParticipant;
+
   const user = await supabaseUserFor(req);
   if (!user) return null;
 
@@ -2291,8 +2307,23 @@ const server = http.createServer(async (req, res) => {
       const p = await participantFor(req);
       if (!p) return json(res, 401, { error: 'Invalid participant session' });
 
-      // Supabase session revocation is handled by the authenticated client.
-      return json(res, 200, { success: true, clientSignOutRequired: true });
+      // Revoke a legacy RoarNet session when this token belongs to one.
+      const supplied = bearer(req);
+      if (supplied) {
+        db.prepare(`
+          UPDATE participant_sessions
+          SET revoked_at = ?
+          WHERE token_hash = ?
+            AND participant_id = ?
+            AND revoked_at IS NULL
+        `).run(now(), hash(supplied), p.id);
+      }
+
+      // Supabase session revocation remains the client's responsibility.
+      return json(res, 200, {
+        success: true,
+        clientSignOutRequired: true
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/admin/nodes/participant') {
