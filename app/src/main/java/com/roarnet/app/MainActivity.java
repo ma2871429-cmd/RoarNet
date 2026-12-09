@@ -58,24 +58,7 @@ public class MainActivity extends AppCompatActivity {
     private RewardedAd rewardedAd;
     private boolean rewardedAdLoading = false;
 
-    // ROARNET_IPSTERR_PROVIDER_V1
-    private static volatile IPsterrProvider ipsterrProvider;
 
-    private static IPsterrProvider getIPsterrProvider(
-            android.content.Context context) {
-        if (ipsterrProvider == null) {
-            synchronized (MainActivity.class) {
-                if (ipsterrProvider == null) {
-                    IPsterrProvider provider =
-                        IPsterrProviderFactory.create();
-                    provider.initialize(context.getApplicationContext());
-                    ipsterrProvider = provider;
-                }
-            }
-        }
-        return ipsterrProvider;
-    }
-    // END ROARNET_IPSTERR_PROVIDER_V1
 
 
     private LinearLayout mainLayout;
@@ -206,52 +189,7 @@ public class MainActivity extends AppCompatActivity {
     // END ROARNET_REWARDED_AD_BRIDGE_V1
 
 
-    // ROARNET_IPSTERR_BRIDGE_V1
-    public final class RoarNetIPsterrBridge {
 
-        @JavascriptInterface
-        public String status() {
-            try {
-                IPsterrProvider provider =
-                    getIPsterrProvider(getApplicationContext());
-
-                JSONObject result = new JSONObject();
-                result.put("provider", "ipsterr");
-                result.put("state", provider.getState().name());
-                result.put("message", provider.getStatusMessage());
-                result.put("configured",
-                    provider.getState() != IPsterrProvider.State.NOT_CONFIGURED);
-                return result.toString();
-            } catch (Exception e) {
-                return "{\"provider\":\"ipsterr\",\"state\":\"ERROR\"}";
-            }
-        }
-
-        @JavascriptInterface
-        public boolean startAfterConsent(boolean explicitConsentAccepted) {
-            SharedPreferences consentPrefs =
-                getSharedPreferences("roarnet_consent", MODE_PRIVATE);
-
-            if (!explicitConsentAccepted ||
-                !consentPrefs.getBoolean("accepted", false)) {
-                return false;
-            }
-
-            try {
-                return getIPsterrProvider(getApplicationContext()).start();
-            } catch (Exception ignored) {
-                return false;
-            }
-        }
-
-        @android.webkit.JavascriptInterface
-        public void stop() {
-            try {
-                getIPsterrProvider(getApplicationContext()).stop();
-            } catch (Exception ignored) { }
-        }
-    }
-    // END ROARNET_IPSTERR_BRIDGE_V1
 
     @Override
     public void onCreate(Bundle state) {
@@ -274,7 +212,7 @@ public class MainActivity extends AppCompatActivity {
             askBackground();
         }
 
-        getIPsterrProvider(getApplicationContext());
+
         captureAuthCode(getIntent());
         showMessage("🦁 RoarNet", "اختر شبكة الاتصال...");
         selectNetworkAndStart(() -> {

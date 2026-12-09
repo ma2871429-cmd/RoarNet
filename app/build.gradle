@@ -1,20 +1,38 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+}
+
+def rewardedAdUnit = project.findProperty("ADMOB_REWARDED_AD_UNIT")
+    ?: "ca-app-pub-3940256099942544/5224354917"
+
+def bannerAdUnit = project.findProperty("ADMOB_BANNER_AD_UNIT")
+    ?: "ca-app-pub-3940256099942544/9214589741"
 
 android {
     namespace 'com.roarnet.app'
     compileSdk 35
     ndkVersion "29.0.14206865"
+
+    buildFeatures {
+        buildConfig true
+    }
+
     defaultConfig {
         applicationId 'com.roarnet.app'
         minSdk 24
+        targetSdk 28
+        versionCode 2
+        versionName '1.1.0'
+
+        buildConfigField "String", "ADMOB_REWARDED_AD_UNIT", "\"${rewardedAdUnit}\""
+        buildConfigField "String", "ADMOB_BANNER_AD_UNIT", "\"${bannerAdUnit}\""
+
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared"
             }
         }
-        targetSdk 28
-        versionCode 2
-        versionName '1.1.0'
+
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -28,8 +46,11 @@ android {
     }
 }
 
-
 dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.biometric:biometric:1.1.0'
+    implementation 'androidx.core:core:1.15.0'
+
     implementation 'com.github.bolivian-peru:android-peer-sdk:v1.3.2'
     implementation 'com.google.android.gms:play-services-ads:23.0.0'
 }
