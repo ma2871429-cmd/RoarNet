@@ -551,6 +551,100 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // ROARNET_ANDROID_RESIDENTIAL_PROXY_BRIDGE_V1
+    private final class RoarNetResidentialProxyBridge {
+
+        @JavascriptInterface
+        public String start(String accessToken, String deviceId) {
+            if (accessToken == null || accessToken.length() < 20 ||
+                accessToken.length() > 4096 || deviceId == null ||
+                !deviceId.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+                return "ERROR: بيانات تشغيل Residential Proxy غير صالحة.";
+            }
+
+            if (!getSharedPreferences("roarnet_consent", MODE_PRIVATE)
+                    .getBoolean("accepted", false)) {
+                return "ERROR: يلزم قبول موافقة مشاركة الإنترنت العامة أولاً.";
+            }
+
+            android.content.SharedPreferences prefs =
+                getSharedPreferences("roarnet_residential_proxy", MODE_PRIVATE);
+
+            if (!prefs.getBoolean("consent_accepted", false) ||
+                !deviceId.equals(prefs.getString("consent_device_id", ""))) {
+                return "ERROR: موافقة Residential Proxy غير مرتبطة بهذا الجهاز.";
+            }
+
+            try {
+                Intent intent = new Intent(
+                    MainActivity.this, ResidentialProxyService.class
+                );
+                intent.setAction(ResidentialProxyService.ACTION_START);
+                intent.putExtra("access_token", accessToken);
+                intent.putExtra("device_id", deviceId);
+
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+
+                return "START_REQUESTED: تم إرسال طلب تشغيل خدمة Residential Proxy؛ ستتحقق الخدمة من الموافقة والاتصال قبل معالجة أي طلب.";
+            } catch (Exception e) {
+                android.util.Log.e(
+                    "RoarNetResidential",
+                    "Unable to request service start",
+                    e
+                );
+                return "ERROR: تعذر تشغيل خدمة Residential Proxy.";
+            }
+        }
+
+        @JavascriptInterface
+        public void stop() {
+            // Stop runtime only; preserve the user's recorded consent.
+            try {
+                stopService(new Intent(
+                    MainActivity.this, ResidentialProxyService.class
+                ));
+            } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public void recordServerConsent(boolean accepted, String deviceId) {
+            if (deviceId == null ||
+                !deviceId.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+                return;
+            }
+
+            android.content.SharedPreferences prefs = getSharedPreferences(
+                "roarnet_residential_proxy", MODE_PRIVATE
+            );
+
+            String storedDeviceId =
+                prefs.getString("consent_device_id", "");
+
+            if (accepted) {
+                prefs.edit()
+                    .putBoolean("consent_accepted", true)
+                    .putString("consent_device_id", deviceId)
+                    .commit();
+            } else if (deviceId.equals(storedDeviceId)) {
+                prefs.edit()
+                    .putBoolean("consent_accepted", false)
+                    .remove("consent_device_id")
+                    .commit();
+
+                try {
+                    stopService(new Intent(
+                        MainActivity.this, ResidentialProxyService.class
+                    ));
+                } catch (Exception ignored) { }
+            }
+        }
+    }
+    // END ROARNET_ANDROID_RESIDENTIAL_PROXY_BRIDGE_V1
+
     // ROARNET_ANDROID_RELAY_BRIDGE_V1
     private final class RoarNetRelayBridge {
 
@@ -1114,6 +1208,10 @@ public class MainActivity extends AppCompatActivity {
             new RoarNetConsentBridge(), "RoarNetConsent"
         );
         web.addJavascriptInterface(new RoarNetRelayBridge(), "RoarNetRelay");
+        web.addJavascriptInterface(
+            new RoarNetResidentialProxyBridge(),
+            "RoarNetResidentialProxy"
+        );
 
         web.addJavascriptInterface(
             new RoarNetRewardedBridge(), "RoarNetRewarded"

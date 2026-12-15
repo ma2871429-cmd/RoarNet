@@ -955,6 +955,85 @@ db.exec(`
 `);
 
 
+
+// ROARNET_RESIDENTIAL_PROXY_CORE_SCHEMA_V1
+db.exec(`
+  CREATE TABLE IF NOT EXISTS residential_proxy_consents (
+    node_id TEXT PRIMARY KEY REFERENCES nodes(id),
+    status TEXT NOT NULL CHECK(status IN ('accepted','revoked')),
+    disclosure_version TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    revoked_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS residential_proxy_requests (
+    request_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    customer_id TEXT NOT NULL REFERENCES customers(id),
+    order_id TEXT NOT NULL REFERENCES orders(id),
+    destination_host TEXT NOT NULL,
+    destination_port INTEGER NOT NULL
+      CHECK(destination_port BETWEEN 1 AND 65535),
+    protocol TEXT NOT NULL DEFAULT 'tcp'
+      CHECK(protocol = 'tcp'),
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK(status IN (
+        'pending','assigned','active','completed',
+        'cancelled','expired','failed','rejected'
+      )),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS residential_proxy_sessions (
+    session_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES residential_proxy_requests(request_id),
+    customer_id TEXT NOT NULL REFERENCES customers(id),
+    order_id TEXT NOT NULL REFERENCES orders(id),
+    node_id TEXT NOT NULL REFERENCES nodes(id),
+    device_id TEXT NOT NULL,
+    destination_host TEXT NOT NULL,
+    destination_port INTEGER NOT NULL
+      CHECK(destination_port BETWEEN 1 AND 65535),
+    protocol TEXT NOT NULL DEFAULT 'tcp'
+      CHECK(protocol = 'tcp'),
+    status TEXT NOT NULL DEFAULT 'PENDING'
+      CHECK(status IN (
+        'PENDING','AUTHORIZED','CONNECTING','ACTIVE',
+        'CLOSING','COMPLETED','REJECTED','EXPIRED',
+        'FAILED','CANCELLED'
+      )),
+    gateway_id TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    updated_at TEXT NOT NULL,
+    bytes_up INTEGER NOT NULL DEFAULT 0 CHECK(bytes_up >= 0),
+    bytes_down INTEGER NOT NULL DEFAULT 0 CHECK(bytes_down >= 0),
+    report_hash TEXT,
+    failure_code TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_rp_sessions_node_status
+    ON residential_proxy_sessions(node_id, status);
+
+  CREATE INDEX IF NOT EXISTS idx_rp_sessions_device_status
+    ON residential_proxy_sessions(device_id, status);
+
+  CREATE INDEX IF NOT EXISTS idx_rp_sessions_customer_status
+    ON residential_proxy_sessions(customer_id, status);
+
+  CREATE INDEX IF NOT EXISTS idx_rp_sessions_expiry
+    ON residential_proxy_sessions(status, expires_at);
+
+  CREATE INDEX IF NOT EXISTS idx_rp_requests_customer_status
+    ON residential_proxy_requests(customer_id, status);
+`);
+// END ROARNET_RESIDENTIAL_PROXY_CORE_SCHEMA_V1
+
 // ROARNET_BUYER_REQUESTS_V1
 db.exec(`
   CREATE TABLE IF NOT EXISTS buyer_requests (
@@ -1108,6 +1187,290 @@ const server = http.createServer(async (req, res) => {
 
       return json(res, 200, { session });
     }
+
+
+    // ROARNET_RESIDENTIAL_PROXY_CUSTOMER_REQUEST_API_V1
+    if (req.method === 'POST' &&
+        url.pathname === '/api/residential-proxy/requests') {
+      const customer = customerFor(req);
+      if (!customer) {
+        return json(res, 401, {
+          error: 'Invalid customer credentials'
+        });
+      }
+
+      const data = await body(req);
+      const orderId = String(data.orderId || '').trim();
+      const destinationHost = String(data.destinationHost || '')
+        .trim().toLowerCase();
+      const destinationPort = Number(data.destinationPort);
+      const protocol = String(data.protocol || 'tcp').toLowerCase();
+      const idempotencyKey = String(data.idempotencyKey || '').trim();
+
+      if (!/^[0-9a-f-]{36}$/i.test(orderId)) {
+        return json(res, 400, { error: 'INVALID_ORDER_ID' });
+      }
+
+      if (!/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)) {
+        return json(res, 400, {
+          error: 'VALID_IDEMPOTENCY_KEY_REQUIRED'
+        });
+      }
+
+      const isIPv6Literal =
+        destinationHost.includes(':') &&
+        /^[0-9a-f:]+$/i.test(destinationHost);
+
+      if (!/^[a-z0-9.-]{1,253}$/.test(destinationHost) &&
+          !isIPv6Literal) {
+        return json(res, 400, {
+          error: 'INVALID_DESTINATION_HOST'
+        });
+      }
+
+      if (
+        !Number.isInteger(destinationPort) ||
+        ![80, 443].includes(destinationPort) ||
+        protocol !== 'tcp'
+      ) {
+        return json(res, 400, {
+          error: 'RESIDENTIAL_PROXY_TCP_PORT_NOT_SUPPORTED'
+        });
+      }
+
+      try {
+        await resolvePublicDestination(destinationHost);
+      } catch (error) {
+        return json(res, 403, {
+          error: 'DESTINATION_NOT_ALLOWED',
+          reason: error.message
+        });
+      }
+
+      const requestPayload = JSON.stringify({
+        customerId: customer.id,
+        orderId,
+        destinationHost,
+        destinationPort,
+        protocol: 'tcp'
+      });
+
+      const requestHash = crypto.createHash('sha256')
+        .update(requestPayload)
+        .digest('hex');
+
+      const existing = db.prepare(`
+        SELECT request_id, customer_id, request_hash,
+               status, created_at, expires_at
+        FROM residential_proxy_requests
+        WHERE idempotency_key = ?
+      `).get(idempotencyKey);
+
+      if (existing) {
+        if (existing.customer_id !== customer.id) {
+          return json(res, 409, {
+            error: 'IDEMPOTENCY_KEY_ALREADY_USED'
+          });
+        }
+
+        if (existing.request_hash !== requestHash) {
+          return json(res, 409, {
+            error: 'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH'
+          });
+        }
+
+        return json(res, 200, {
+          reused: true,
+          request: {
+            requestId: existing.request_id,
+            status: existing.status,
+            createdAt: existing.created_at,
+            expiresAt: existing.expires_at
+          }
+        });
+      }
+
+      const order = db.prepare(`
+        SELECT id, package_bytes, net_cents
+        FROM orders
+        WHERE id = ?
+          AND customer_id = ?
+          AND status = 'paid'
+          AND net_cents IS NOT NULL
+          AND net_cents > 0
+      `).get(orderId, customer.id);
+
+      if (!order) {
+        return json(res, 403, {
+          error: 'VERIFIED_PAID_ORDER_REQUIRED'
+        });
+      }
+
+      const allocated = Number(db.prepare(`
+        SELECT COALESCE(SUM(bytes), 0) AS total
+        FROM traffic_event_allocations
+        WHERE order_id = ?
+      `).get(orderId).total || 0);
+
+      if (!Number.isSafeInteger(allocated) ||
+          allocated >= Number(order.package_bytes)) {
+        return json(res, 409, {
+          error: 'ORDER_TRAFFIC_CAPACITY_EXHAUSTED'
+        });
+      }
+
+      const requestId = crypto.randomUUID();
+      const timestamp = now();
+      const expiresAt = new Date(
+        Date.now() + 10 * 60 * 1000
+      ).toISOString();
+
+      db.prepare(`
+        INSERT INTO residential_proxy_requests (
+          request_id, idempotency_key,
+          customer_id, order_id,
+          destination_host, destination_port,
+          protocol, request_hash, status,
+          created_at, updated_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'tcp', ?,
+                  'pending', ?, ?, ?)
+      `).run(
+        requestId,
+        idempotencyKey,
+        customer.id,
+        order.id,
+        destinationHost,
+        destinationPort,
+        requestHash,
+        timestamp,
+        timestamp,
+        expiresAt
+      );
+
+      return json(res, 201, {
+        ok: true,
+        request: {
+          requestId,
+          status: 'pending',
+          destinationHost,
+          destinationPort,
+          protocol: 'tcp',
+          createdAt: timestamp,
+          expiresAt
+        }
+      });
+    }
+
+    // ROARNET_RESIDENTIAL_PROXY_CUSTOMER_ACCESS_API_V1
+    const residentialCustomerRequestMatch = url.pathname.match(
+      /^\/api\/residential-proxy\/requests\/([0-9a-f-]{36})$/i
+    );
+
+    if (req.method === 'GET' && residentialCustomerRequestMatch) {
+      const customer = customerFor(req);
+      if (!customer) {
+        return json(res, 401, {
+          success: false,
+          error: 'VALID_CUSTOMER_TOKEN_REQUIRED'
+        });
+      }
+
+      const requestId = residentialCustomerRequestMatch[1];
+
+      const request = db.prepare(`
+        SELECT
+          r.request_id AS requestId,
+          r.status,
+          r.destination_host AS destinationHost,
+          r.destination_port AS destinationPort,
+          r.protocol,
+          r.created_at AS createdAt,
+          r.updated_at AS updatedAt,
+          r.expires_at AS expiresAt
+        FROM residential_proxy_requests r
+        WHERE r.request_id = ? AND r.customer_id = ?
+      `).get(requestId, customer.id);
+
+      if (!request) {
+        return json(res, 404, {
+          success: false,
+          error: 'RESIDENTIAL_REQUEST_NOT_FOUND'
+        });
+      }
+
+      const session = db.prepare(`
+        SELECT
+          session_id AS sessionId,
+          status,
+          created_at AS createdAt,
+          expires_at AS expiresAt,
+          started_at AS startedAt,
+          ended_at AS endedAt,
+          bytes_up AS bytesUp,
+          bytes_down AS bytesDown,
+          failure_code AS failureCode
+        FROM residential_proxy_sessions
+        WHERE request_id = ? AND customer_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+      `).get(requestId, customer.id);
+
+      return json(res, 200, {
+        success: true,
+        request,
+        session: session || null
+      });
+    }
+
+    const residentialCustomerSessionMatch = url.pathname.match(
+      /^\/api\/residential-proxy\/customer\/sessions\/([0-9a-f-]{36})$/i
+    );
+
+    if (req.method === 'GET' && residentialCustomerSessionMatch) {
+      const customer = customerFor(req);
+      if (!customer) {
+        return json(res, 401, {
+          success: false,
+          error: 'VALID_CUSTOMER_TOKEN_REQUIRED'
+        });
+      }
+
+      const sessionId = residentialCustomerSessionMatch[1];
+
+      const session = db.prepare(`
+        SELECT
+          session_id AS sessionId,
+          status,
+          expires_at AS expiresAt
+        FROM residential_proxy_sessions
+        WHERE session_id = ? AND customer_id = ?
+      `).get(sessionId, customer.id);
+
+      if (!session) {
+        return json(res, 404, {
+          success: false,
+          error: 'RESIDENTIAL_SESSION_NOT_FOUND'
+        });
+      }
+
+      const expiresAtMs = Date.parse(String(session.expiresAt || ''));
+      const authorized =
+        ['AUTHORIZED', 'CONNECTING', 'ACTIVE'].includes(
+          String(session.status || '').toUpperCase()
+        ) &&
+        Number.isFinite(expiresAtMs) &&
+        expiresAtMs > Date.now();
+
+      return json(res, 200, {
+        success: true,
+        authorized,
+        error: authorized ? undefined : 'RESIDENTIAL_SESSION_NOT_ACTIVE',
+        session
+      });
+    }
+    // END ROARNET_RESIDENTIAL_PROXY_CUSTOMER_ACCESS_API_V1
+
+    // END ROARNET_RESIDENTIAL_PROXY_CUSTOMER_REQUEST_API_V1
 
     if (req.method === 'POST' &&
         url.pathname === '/api/relay/sessions') {
@@ -1443,6 +1806,521 @@ const server = http.createServer(async (req, res) => {
     }
 
 
+
+
+
+    // ROARNET_RESIDENTIAL_PROXY_LIFECYCLE_V1
+    const residentialTransitionMatch = url.pathname.match(
+      /^\/api\/residential-proxy\/gateway\/sessions\/([0-9a-f-]{36})\/transition$/i
+    );
+
+    if (req.method === 'POST' && residentialTransitionMatch) {
+      const supplied = bearer(req);
+
+      if (RELAY_GATEWAY_TOKEN.length < 32 || !supplied) {
+        return json(res, 503, {
+          success: false,
+          error: 'GATEWAY_AUTH_NOT_CONFIGURED'
+        });
+      }
+
+      const actual = Buffer.from(hash(supplied));
+      const expected = Buffer.from(hash(RELAY_GATEWAY_TOKEN));
+
+      if (actual.length !== expected.length ||
+          !crypto.timingSafeEqual(actual, expected)) {
+        return json(res, 401, {
+          success: false,
+          error: 'INVALID_GATEWAY_CREDENTIALS'
+        });
+      }
+
+      const data = await body(req);
+      const gatewayId = String(data.gatewayId || '');
+      const target = String(data.targetStatus || '').toUpperCase();
+      const sessionId = residentialTransitionMatch[1];
+
+      if (gatewayId !== RELAY_GATEWAY_ID) {
+        return json(res, 403, {
+          success: false,
+          error: 'GATEWAY_IDENTITY_MISMATCH'
+        });
+      }
+
+      const allowed = {
+        AUTHORIZED: ['CONNECTING', 'FAILED', 'CANCELLED', 'EXPIRED'],
+        CONNECTING: ['ACTIVE', 'FAILED', 'CANCELLED', 'EXPIRED'],
+        ACTIVE: ['CLOSING', 'FAILED', 'CANCELLED', 'EXPIRED'],
+        CLOSING: ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED']
+      };
+
+      if (!Object.values(allowed).some(states => states.includes(target))) {
+        return json(res, 400, {
+          success: false,
+          error: 'INVALID_RESIDENTIAL_TRANSITION'
+        });
+      }
+
+      if (target === 'ACTIVE' && data.connected !== true) {
+        return json(res, 400, {
+          success: false,
+          error: 'REAL_CONNECTION_CONFIRMATION_REQUIRED'
+        });
+      }
+
+      const reportHash = String(data.reportHash || '').toLowerCase();
+      const bytesUp = data.bytesUp;
+      const bytesDown = data.bytesDown;
+
+      if (target === 'COMPLETED' &&
+          (!/^[a-f0-9]{64}$/.test(reportHash) ||
+           ![bytesUp, bytesDown].every(
+             value => Number.isSafeInteger(value) && value >= 0
+           ) ||
+           !Number.isSafeInteger(bytesUp + bytesDown))) {
+        return json(res, 400, {
+          success: false,
+          error: 'VALID_GATEWAY_TRAFFIC_REPORT_REQUIRED'
+        });
+      }
+
+      const failureCode = String(data.failureCode || '').trim();
+      if (target === 'FAILED' &&
+          !/^[A-Z0-9_-]{3,64}$/.test(failureCode)) {
+        return json(res, 400, {
+          success: false,
+          error: 'VALID_FAILURE_CODE_REQUIRED'
+        });
+      }
+
+      const timestamp = now();
+
+      db.exec('BEGIN IMMEDIATE');
+
+      try {
+        const session = db.prepare(`
+          SELECT
+            s.session_id,
+            s.request_id,
+            s.customer_id,
+            s.order_id,
+            s.node_id,
+            s.device_id,
+            s.status,
+            s.gateway_id,
+            s.expires_at,
+            o.status AS order_status,
+            o.net_cents,
+            (
+              SELECT rpc.status
+              FROM residential_proxy_consents rpc
+              WHERE rpc.node_id = s.node_id
+            ) AS residential_consent_status,
+            (
+              SELECT rpc.revoked_at
+              FROM residential_proxy_consents rpc
+              WHERE rpc.node_id = s.node_id
+            ) AS residential_revoked_at,
+            (
+              SELECT rpc.disclosure_version
+              FROM residential_proxy_consents rpc
+              WHERE rpc.node_id = s.node_id
+            ) AS residential_disclosure_version,
+            (
+              SELECT rpc.accepted_at
+              FROM residential_proxy_consents rpc
+              WHERE rpc.node_id = s.node_id
+            ) AS residential_accepted_at,
+            (
+              SELECT sc.revoked_at
+              FROM sharing_consents sc
+              WHERE sc.node_id = s.node_id
+            ) AS sharing_revoked_at,
+            (
+              SELECT sc.disclosure_version
+              FROM sharing_consents sc
+              WHERE sc.node_id = s.node_id
+            ) AS sharing_disclosure_version,
+            (
+              SELECT sc.accepted_at
+              FROM sharing_consents sc
+              WHERE sc.node_id = s.node_id
+            ) AS sharing_accepted_at
+          FROM residential_proxy_sessions s
+          JOIN orders o
+            ON o.id = s.order_id
+            AND o.customer_id = s.customer_id
+          WHERE s.session_id = ?
+          LIMIT 1
+        `).get(sessionId);
+
+        if (!session || session.gateway_id !== gatewayId) {
+          db.exec('ROLLBACK');
+          return json(res, 404, {
+            success: false,
+            error: 'RESIDENTIAL_SESSION_NOT_FOUND'
+          });
+        }
+
+        if (Date.parse(session.expires_at) <= Date.now() &&
+            !['COMPLETED', 'FAILED', 'REJECTED', 'CANCELLED', 'EXPIRED'].includes(session.status)) {
+          db.prepare(`
+            UPDATE residential_proxy_sessions
+            SET status = 'EXPIRED',
+                ended_at = COALESCE(ended_at, ?),
+                updated_at = ?
+            WHERE session_id = ?
+          `).run(timestamp, timestamp, sessionId);
+
+          db.prepare(`
+            UPDATE residential_proxy_requests
+            SET status = 'expired', updated_at = ?
+            WHERE request_id = ? AND status = 'assigned'
+          `).run(timestamp, session.request_id);
+
+          db.exec('COMMIT');
+          return json(res, 409, {
+            success: false,
+            error: 'RESIDENTIAL_SESSION_EXPIRED',
+            status: 'EXPIRED'
+          });
+        }
+
+        // ROARNET_RESIDENTIAL_COMPLETED_IDEMPOTENCY_V1
+        if (session.status === 'COMPLETED' && target === 'COMPLETED') {
+          const completed = db.prepare(`
+            SELECT bytes_up, bytes_down, report_hash
+            FROM residential_proxy_sessions
+            WHERE session_id = ?
+          `).get(sessionId);
+
+          const matches =
+            completed &&
+            completed.report_hash === reportHash &&
+            Number(completed.bytes_up) === bytesUp &&
+            Number(completed.bytes_down) === bytesDown;
+
+          db.exec('COMMIT');
+
+          if (matches) {
+            return json(res, 200, {
+              success: true,
+              sessionId,
+              previousStatus: 'COMPLETED',
+              status: 'COMPLETED',
+              payable: false,
+              reconciliationStatus: 'pending',
+              idempotent: true
+            });
+          }
+
+          return json(res, 409, {
+            success: false,
+            error: 'RESIDENTIAL_COMPLETION_REPORT_MISMATCH',
+            currentStatus: 'COMPLETED'
+          });
+        }
+        // END ROARNET_RESIDENTIAL_COMPLETED_IDEMPOTENCY_V1
+
+        if (!(allowed[session.status] || []).includes(target)) {
+          db.exec('ROLLBACK');
+          return json(res, 409, {
+            success: false,
+            error: 'RESIDENTIAL_SESSION_TRANSITION_CONFLICT',
+            currentStatus: session.status
+          });
+        }
+
+        const consentActive =
+          session.residential_consent_status === 'accepted' &&
+          session.residential_revoked_at == null &&
+          session.residential_disclosure_version === 'roarnet-residential-proxy-v1' &&
+          session.residential_accepted_at != null &&
+          session.sharing_revoked_at == null &&
+          session.sharing_disclosure_version === 'roarnet-sharing-v1' &&
+          session.sharing_accepted_at != null;
+
+        if (['CONNECTING', 'ACTIVE'].includes(target) &&
+            (!consentActive ||
+             session.order_status !== 'paid' ||
+             Number(session.net_cents) <= 0)) {
+          db.exec('ROLLBACK');
+          return json(res, 403, {
+            success: false,
+            error: 'RESIDENTIAL_AUTHORIZATION_REVOKED'
+          });
+        }
+
+        const result = db.prepare(`
+          UPDATE residential_proxy_sessions
+          SET status = ?,
+              updated_at = ?,
+              started_at = CASE
+                WHEN ? = 'ACTIVE' THEN COALESCE(started_at, ?)
+                ELSE started_at
+              END,
+              ended_at = CASE
+                WHEN ? IN ('COMPLETED','FAILED','CANCELLED','EXPIRED')
+                  THEN COALESCE(ended_at, ?)
+                ELSE ended_at
+              END,
+              bytes_up = CASE
+                WHEN ? = 'COMPLETED' THEN ?
+                ELSE bytes_up
+              END,
+              bytes_down = CASE
+                WHEN ? = 'COMPLETED' THEN ?
+                ELSE bytes_down
+              END,
+              report_hash = CASE
+                WHEN ? = 'COMPLETED' THEN ?
+                ELSE report_hash
+              END,
+              failure_code = CASE
+                WHEN ? = 'FAILED' THEN ?
+                ELSE failure_code
+              END
+          WHERE session_id = ? AND status = ?
+        `).run(
+          target, timestamp,
+          target, timestamp,
+          target, timestamp,
+          target, target === 'COMPLETED' ? bytesUp : 0,
+          target, target === 'COMPLETED' ? bytesDown : 0,
+          target, target === 'COMPLETED' ? reportHash : null,
+          target, target === 'FAILED' ? failureCode : null,
+          sessionId, session.status
+        );
+
+        if (Number(result.changes) !== 1) {
+          db.exec('ROLLBACK');
+          return json(res, 409, {
+            success: false,
+            error: 'RESIDENTIAL_SESSION_TRANSITION_CONFLICT'
+          });
+        }
+
+        const requestStatus = {
+          COMPLETED: 'completed',
+          FAILED: 'failed',
+          CANCELLED: 'cancelled',
+          EXPIRED: 'expired'
+        }[target];
+
+        if (requestStatus) {
+          db.prepare(`
+            UPDATE residential_proxy_requests
+            SET status = ?, updated_at = ?
+            WHERE request_id = ? AND status = 'assigned'
+          `).run(requestStatus, timestamp, session.request_id);
+        }
+
+        db.exec('COMMIT');
+
+        return json(res, 200, {
+          success: true,
+          sessionId,
+          previousStatus: session.status,
+          status: target,
+          payable: false,
+          reconciliationStatus:
+            target === 'COMPLETED' ? 'pending' : undefined
+        });
+
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw error;
+      }
+    }
+    // END ROARNET_RESIDENTIAL_PROXY_LIFECYCLE_V1
+
+    // ROARNET_RESIDENTIAL_PROXY_GATEWAY_NEXT_V1
+    if (req.method === 'POST' &&
+        url.pathname === '/api/residential-proxy/gateway/next') {
+
+      const supplied = bearer(req);
+
+      if (RELAY_GATEWAY_TOKEN.length < 32 || !supplied) {
+        return json(res, 503, { error: 'GATEWAY_AUTH_NOT_CONFIGURED' });
+      }
+
+      const actual = Buffer.from(hash(supplied));
+      const expected = Buffer.from(hash(RELAY_GATEWAY_TOKEN));
+
+      if (actual.length !== expected.length ||
+          !crypto.timingSafeEqual(actual, expected)) {
+        return json(res, 401, { error: 'INVALID_GATEWAY_CREDENTIALS' });
+      }
+
+      if (RELAY_GATEWAY_ID.length < 3) {
+        return json(res, 503, { error: 'GATEWAY_ID_NOT_CONFIGURED' });
+      }
+
+      const data = await body(req);
+      const gatewayId = String(data.gatewayId || '');
+      const deviceId = String(data.deviceId || '');
+
+      if (gatewayId !== RELAY_GATEWAY_ID) {
+        return json(res, 403, { error: 'GATEWAY_IDENTITY_MISMATCH' });
+      }
+
+      if (!/^[0-9a-f-]{36}$/i.test(deviceId)) {
+        return json(res, 400, { error: 'INVALID_DEVICE_ID' });
+      }
+
+      const timestamp = now();
+
+      db.exec('BEGIN IMMEDIATE');
+
+      try {
+        db.prepare(`
+          UPDATE residential_proxy_requests
+          SET status = 'expired', updated_at = ?
+          WHERE status = 'pending'
+            AND expires_at <= ?
+        `).run(timestamp, timestamp);
+
+        const assignment = db.prepare(`
+          SELECT
+            r.request_id,
+            r.customer_id,
+            r.order_id,
+            r.destination_host,
+            r.destination_port,
+            r.protocol,
+            r.expires_at,
+            n.id AS node_id
+          FROM residential_proxy_requests r
+          JOIN orders o
+            ON o.id = r.order_id
+            AND o.customer_id = r.customer_id
+          JOIN nodes n
+            ON n.id = ?
+            AND n.status = 'active'
+            AND n.participant_id IS NOT NULL
+          JOIN sharing_consents sc
+            ON sc.node_id = n.id
+            AND sc.revoked_at IS NULL
+            AND sc.disclosure_version = 'roarnet-sharing-v1'
+          JOIN residential_proxy_consents rpc
+            ON rpc.node_id = n.id
+            AND rpc.status = 'accepted'
+            AND rpc.revoked_at IS NULL
+            AND rpc.disclosure_version = 'roarnet-residential-proxy-v1'
+          WHERE r.status = 'pending'
+            AND r.expires_at > ?
+            AND o.status = 'paid'
+            AND o.net_cents > 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM residential_proxy_sessions other
+              WHERE other.device_id = n.id
+                AND other.status IN (
+                  'PENDING','AUTHORIZED','CONNECTING',
+                  'ACTIVE','CLOSING'
+                )
+            )
+          ORDER BY r.created_at ASC
+          LIMIT 1
+        `).get(deviceId, timestamp);
+
+        if (!assignment) {
+          db.exec('COMMIT');
+          return json(res, 200, {
+            success: true,
+            assignment: null,
+            reason: 'NO_ELIGIBLE_RESIDENTIAL_PROXY_REQUEST',
+            trafficForwarding: false
+          });
+        }
+
+        const sessionId = crypto.randomUUID();
+
+        const inserted = db.prepare(`
+          INSERT INTO residential_proxy_sessions (
+            session_id,
+            request_id,
+            customer_id,
+            order_id,
+            node_id,
+            device_id,
+            destination_host,
+            destination_port,
+            protocol,
+            status,
+            gateway_id,
+            created_at,
+            expires_at,
+            updated_at
+          )
+          SELECT
+            ?, request_id, customer_id, order_id,
+            ?, ?, destination_host, destination_port,
+            protocol, 'AUTHORIZED', ?, ?, expires_at, ?
+          FROM residential_proxy_requests
+          WHERE request_id = ?
+            AND status = 'pending'
+            AND expires_at > ?
+        `).run(
+          sessionId,
+          assignment.node_id,
+          deviceId,
+          gatewayId,
+          timestamp,
+          timestamp,
+          assignment.request_id,
+          timestamp
+        );
+
+        if (Number(inserted.changes) !== 1) {
+          db.exec('ROLLBACK');
+          return json(res, 409, {
+            error: 'RESIDENTIAL_SESSION_ASSIGNMENT_CONFLICT'
+          });
+        }
+
+        const updated = db.prepare(`
+          UPDATE residential_proxy_requests
+          SET status = 'assigned',
+              updated_at = ?
+          WHERE request_id = ?
+            AND status = 'pending'
+            AND expires_at > ?
+        `).run(timestamp, assignment.request_id, timestamp);
+
+        if (Number(updated.changes) !== 1) {
+          db.exec('ROLLBACK');
+          return json(res, 409, {
+            error: 'RESIDENTIAL_REQUEST_ASSIGNMENT_CONFLICT'
+          });
+        }
+
+        db.exec('COMMIT');
+
+        return json(res, 200, {
+          success: true,
+          assignment: {
+            sessionId,
+            requestId: assignment.request_id,
+            nodeId: assignment.node_id,
+            deviceId,
+            customerId: assignment.customer_id,
+            orderId: assignment.order_id,
+            destinationHost: assignment.destination_host,
+            destinationPort: assignment.destination_port,
+            protocol: assignment.protocol,
+            expiresAt: assignment.expires_at
+          },
+          status: 'AUTHORIZED',
+          trafficForwarding: false
+        });
+
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw error;
+      }
+    }
+    // END ROARNET_RESIDENTIAL_PROXY_GATEWAY_NEXT_V1
 
     // ROARNET_RELAY_GATEWAY_NEXT_V1
     if (req.method === 'POST' &&
@@ -3928,7 +4806,167 @@ $('createCustomer').onclick=async()=>{
       });
     }
 
-    // ROARNET_ACCOUNT_DEVICE_CONSENTS_V1
+
+// ROARNET_RESIDENTIAL_PROXY_DEVICE_CONSENT_API_V1
+{
+  const residentialConsentVersion = 'roarnet-residential-proxy-v1';
+  const consentPath =
+    '/api/participant/device/residential-proxy-consent';
+  const revokePath =
+    '/api/participant/device/residential-proxy-consent/revoke';
+
+  if (url.pathname === consentPath && req.method === 'GET') {
+    const auth = await participantDeviceFor(
+      req, url.searchParams.get('deviceId')
+    );
+
+    if (auth.error) {
+      const status =
+        auth.error === 'PARTICIPANT_SESSION_INVALID' ? 401 :
+        auth.error === 'DEVICE_ID_REQUIRED' ? 400 : 403;
+      return json(res, status, { error: auth.error });
+    }
+
+    const consent = db.prepare(`
+      SELECT status, accepted_at, revoked_at, disclosure_version
+      FROM residential_proxy_consents
+      WHERE node_id = ?
+    `).get(auth.device.id);
+
+    const accepted = Boolean(
+      consent &&
+      consent.status === 'accepted' &&
+      !consent.revoked_at &&
+      consent.disclosure_version === residentialConsentVersion
+    );
+
+    return json(res, 200, {
+      deviceId: auth.device.id,
+      service: 'residential_proxy',
+      accepted,
+      acceptedAt: consent?.accepted_at || null,
+      revokedAt: consent?.revoked_at || null,
+      disclosureVersion: consent?.disclosure_version || null
+    });
+  }
+
+  if (url.pathname === consentPath && req.method === 'POST') {
+    const data = await body(req);
+    const auth = await participantDeviceFor(req, data.deviceId);
+
+    if (auth.error) {
+      const status =
+        auth.error === 'PARTICIPANT_SESSION_INVALID' ? 401 :
+        auth.error === 'DEVICE_ID_REQUIRED' ? 400 : 403;
+      return json(res, status, { error: auth.error });
+    }
+
+    if (
+      data.accepted !== true ||
+      data.disclosureVersion !== residentialConsentVersion
+    ) {
+      return json(res, 400, {
+        error: 'Explicit Residential Proxy consent and current disclosure version are required',
+        service: 'residential_proxy',
+        requiredDisclosureVersion: residentialConsentVersion
+      });
+    }
+
+    const acceptedAt = now();
+
+    db.prepare(`
+      INSERT INTO residential_proxy_consents
+        (node_id, status, disclosure_version, accepted_at, revoked_at)
+      VALUES (?, 'accepted', ?, ?, NULL)
+      ON CONFLICT(node_id) DO UPDATE SET
+        status = 'accepted',
+        disclosure_version = excluded.disclosure_version,
+        accepted_at = excluded.accepted_at,
+        revoked_at = NULL
+    `).run(
+      auth.device.id,
+      residentialConsentVersion,
+      acceptedAt
+    );
+
+    return json(res, 200, {
+      ok: true,
+      deviceId: auth.device.id,
+      service: 'residential_proxy',
+      accepted: true,
+      acceptedAt,
+      disclosureVersion: residentialConsentVersion
+    });
+  }
+
+  if (url.pathname === revokePath && req.method === 'POST') {
+    const data = await body(req);
+    const auth = await participantDeviceFor(req, data.deviceId);
+
+    if (auth.error) {
+      const status =
+        auth.error === 'PARTICIPANT_SESSION_INVALID' ? 401 :
+        auth.error === 'DEVICE_ID_REQUIRED' ? 400 : 403;
+      return json(res, status, { error: auth.error });
+    }
+
+    const revokedAt = now();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`
+        UPDATE residential_proxy_consents
+        SET status = 'revoked', revoked_at = ?
+        WHERE node_id = ?
+      `).run(revokedAt, auth.device.id);
+
+      db.prepare(`
+        UPDATE residential_proxy_requests
+        SET status = 'cancelled',
+            updated_at = ?
+        WHERE status IN ('assigned', 'active')
+          AND request_id IN (
+            SELECT request_id
+            FROM residential_proxy_sessions
+            WHERE node_id = ?
+              AND status IN (
+                'PENDING','AUTHORIZED','CONNECTING',
+                'ACTIVE','CLOSING'
+              )
+          )
+      `).run(revokedAt, auth.device.id);
+
+      db.prepare(`
+        UPDATE residential_proxy_sessions
+        SET status = 'CANCELLED',
+            ended_at = ?,
+            updated_at = ?
+        WHERE node_id = ?
+          AND status IN (
+            'PENDING','AUTHORIZED','CONNECTING',
+            'ACTIVE','CLOSING'
+          )
+      `).run(revokedAt, revokedAt, auth.device.id);
+
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    return json(res, 200, {
+      ok: true,
+      deviceId: auth.device.id,
+      service: 'residential_proxy',
+      accepted: false,
+      revokedAt,
+      cancelledSessions: true
+    });
+  }
+}
+// END ROARNET_RESIDENTIAL_PROXY_DEVICE_CONSENT_API_V1
+
+// ROARNET_ACCOUNT_DEVICE_CONSENTS_V1
     const sharingConsentPaths = [
       '/api/participant/device/consent',
       '/api/participant/device/consent/revoke'

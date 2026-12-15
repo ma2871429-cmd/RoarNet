@@ -1170,6 +1170,23 @@ select {
   <button id="rn-proxies-consent-revoke" type="button">سحب موافقة Proxies.sx</button>
 </section>
 
+<section id="rn-residential-proxy-consent" hidden style="max-width:520px;margin:18px auto;padding:20px;border:1px solid #b58a35;border-radius:16px;background:#10283a;color:#effaff;text-align:right">
+  <h3>مشاركة الاتصال السكني — Residential Proxy</h3>
+  <p>هذه موافقة مستقلة تسمح باستخدام عنوان IP واتصال جهازك لتمرير طلبات إنترنت من عملاء RoarNet المعتمدين.</p>
+  <ul style="line-height:1.9">
+    <li>قد تمر طلبات أطراف ثالثة عبر اتصالك وعنوان IP الخاص بك.</li>
+    <li>قد يستهلك النشاط بيانات الإنترنت من باقتك.</li>
+    <li>تُدار الجلسات وفق ضوابط RoarNet وسياسة الاستخدام ومنع إساءة الشبكة.</li>
+    <li>قبول الموافقة لا يعني بدء نقل البيانات تلقائياً.</li>
+    <li>يمكنك إيقاف الخدمة وسحب الموافقة في أي وقت.</li>
+  </ul>
+  <p id="rn-residential-proxy-state" role="status" aria-live="polite"></p>
+  <button id="rn-residential-proxy-accept" type="button">أوافق على مشاركة الاتصال السكني</button>
+  <button id="rn-residential-proxy-start" type="button" hidden>تشغيل خدمة Residential Proxy</button>
+  <button id="rn-residential-proxy-stop" type="button" hidden>إيقاف الخدمة</button>
+  <button id="rn-residential-proxy-revoke" type="button" hidden>سحب موافقة Residential Proxy</button>
+</section>
+
 <script type="module">
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -1357,12 +1374,193 @@ async function loadProxiesConsent() {
   return loadProviderConsent('proxies_sx', 'proxies', 'Proxies.sx');
 }
 
+// ROARNET_RESIDENTIAL_PROXY_CONSENT_UI_V1
+let rnResidentialProxyActiveDeviceId = '';
+
+async function loadResidentialProxyConsent() {
+  const panel = document.getElementById('rn-residential-proxy-consent');
+  const state = document.getElementById('rn-residential-proxy-state');
+  const acceptButton = document.getElementById('rn-residential-proxy-accept');
+  const startButton = document.getElementById('rn-residential-proxy-start');
+  const stopButton = document.getElementById('rn-residential-proxy-stop');
+  const revokeButton = document.getElementById('rn-residential-proxy-revoke');
+
+  if (!selectedDeviceId) {
+    panel.hidden = true;
+    return;
+  }
+
+  panel.hidden = false;
+  const requestedDeviceId = selectedDeviceId;
+
+  try {
+    const data = await walletRequest(
+      '/api/participant/device/residential-proxy-consent?deviceId=' +
+      encodeURIComponent(requestedDeviceId)
+    );
+
+    if (selectedDeviceId !== requestedDeviceId) return;
+
+    const accepted = data.accepted === true &&
+      data.deviceId === requestedDeviceId &&
+      data.service === 'residential_proxy' &&
+      data.disclosureVersion === 'roarnet-residential-proxy-v1';
+
+    if (!accepted && rnResidentialProxyActiveDeviceId === requestedDeviceId) {
+      if (window.RoarNetResidentialProxy) {
+        window.RoarNetResidentialProxy.stop();
+      }
+      rnResidentialProxyActiveDeviceId = '';
+    }
+
+    if (window.RoarNetResidentialProxy) {
+      window.RoarNetResidentialProxy.recordServerConsent(
+        accepted, requestedDeviceId
+      );
+    }
+
+    state.textContent = accepted
+      ? 'الموافقة السكنية فعالة منذ: ' + (data.acceptedAt || 'تاريخ التسجيل') +
+        '. الخدمة لا تنقل البيانات في المرحلة الحالية.'
+      : 'موافقة Residential Proxy غير مفعلة.';
+
+    acceptButton.hidden = accepted;
+    startButton.hidden = !accepted ||
+      rnResidentialProxyActiveDeviceId === requestedDeviceId;
+    stopButton.hidden = rnResidentialProxyActiveDeviceId !== requestedDeviceId;
+    revokeButton.hidden = !accepted;
+  } catch (error) {
+    if (selectedDeviceId !== requestedDeviceId) return;
+    state.textContent = error.message;
+    acceptButton.hidden = true;
+    startButton.hidden = true;
+    stopButton.hidden = true;
+    revokeButton.hidden = true;
+  }
+}
+async function saveResidentialProxyConsent(accepted) {
+  if (!selectedDeviceId) {
+    alert('اختر جهازاً أولاً.');
+    return;
+  }
+
+  const requestedDeviceId = selectedDeviceId;
+  const state = document.getElementById('rn-residential-proxy-state');
+  state.textContent = accepted
+    ? 'جارٍ تسجيل موافقة Residential Proxy على الخادم...'
+    : 'جارٍ سحب الموافقة وإلغاء الجلسات على الخادم...';
+
+  try {
+    const path = accepted
+      ? '/api/participant/device/residential-proxy-consent'
+      : '/api/participant/device/residential-proxy-consent/revoke';
+
+    const payload = accepted
+      ? {
+          deviceId: requestedDeviceId,
+          accepted: true,
+          disclosureVersion: 'roarnet-residential-proxy-v1'
+        }
+      : { deviceId: requestedDeviceId };
+
+    await walletRequest(path, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+
+    if (selectedDeviceId !== requestedDeviceId) return;
+
+    if (window.RoarNetResidentialProxy) {
+      window.RoarNetResidentialProxy.recordServerConsent(
+        accepted, requestedDeviceId
+      );
+    }
+
+    if (!accepted) {
+      rnResidentialProxyActiveDeviceId = '';
+    }
+
+    await loadResidentialProxyConsent();
+  } catch (error) {
+    if (selectedDeviceId !== requestedDeviceId) return;
+    state.textContent = 'لم تتغير الموافقة: ' + error.message;
+  }
+}
+async function startResidentialProxyService() {
+  const state = document.getElementById('rn-residential-proxy-state');
+  const requestedDeviceId = selectedDeviceId;
+
+  if (!requestedDeviceId) {
+    state.textContent = 'اختر جهازاً أولاً.';
+    return;
+  }
+
+  try {
+    if (!window.RoarNetResidentialProxy) {
+      throw new Error('جسر Android غير متاح.');
+    }
+
+    const consent = await walletRequest(
+      '/api/participant/device/residential-proxy-consent?deviceId=' +
+      encodeURIComponent(requestedDeviceId)
+    );
+
+    if (selectedDeviceId !== requestedDeviceId) return;
+
+    if (consent.accepted !== true ||
+        consent.deviceId !== requestedDeviceId ||
+        consent.disclosureVersion !== 'roarnet-residential-proxy-v1') {
+      throw new Error('موافقة Residential Proxy غير فعالة على الخادم.');
+    }
+
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) throw new Error('سجّل الدخول أولاً.');
+
+    if (selectedDeviceId !== requestedDeviceId) return;
+
+    window.RoarNetResidentialProxy.recordServerConsent(
+      true, requestedDeviceId
+    );
+
+    const result = window.RoarNetResidentialProxy.start(
+      session.access_token, requestedDeviceId
+    );
+
+    if (typeof result !== 'string' ||
+        !result.startsWith('START_REQUESTED:')) {
+      throw new Error(
+        typeof result === 'string'
+          ? result.replace(/^ERROR:\s*/, '')
+          : 'تعذر تأكيد طلب تشغيل الخدمة.'
+      );
+    }
+
+    rnResidentialProxyActiveDeviceId = requestedDeviceId;
+    state.textContent = result.substring('START_REQUESTED:'.length).trim();
+    await loadResidentialProxyConsent();
+  } catch (error) {
+    if (selectedDeviceId !== requestedDeviceId) return;
+    state.textContent = error.message;
+  }
+}
+function stopResidentialProxyService() {
+  if (window.RoarNetResidentialProxy) {
+    window.RoarNetResidentialProxy.stop();
+  }
+  rnResidentialProxyActiveDeviceId = '';
+  document.getElementById('rn-residential-proxy-state').textContent =
+    'تم إرسال طلب إيقاف الخدمة محلياً.';
+  loadResidentialProxyConsent();
+}
+// END ROARNET_RESIDENTIAL_PROXY_CONSENT_UI_V1
+
 async function loadAllDeviceConsents() {
   if (!selectedDeviceId) return;
 
   await Promise.all([
     loadConsent(),
-    loadProxiesConsent()
+    loadProxiesConsent(),
+    loadResidentialProxyConsent()
   ]);
 }
 
@@ -1767,6 +1965,30 @@ document.getElementById('rn-proxies-consent-accept')
 
 document.getElementById('rn-proxies-consent-revoke')
   .addEventListener('click', () => saveProviderConsent('proxies_sx', 'proxies', false));
+
+document.getElementById('rn-residential-proxy-accept')
+  .addEventListener('click', () => saveResidentialProxyConsent(true));
+
+document.getElementById('rn-residential-proxy-revoke')
+  .addEventListener('click', () => saveResidentialProxyConsent(false));
+
+document.getElementById('rn-residential-proxy-start')
+  .addEventListener('click', startResidentialProxyService);
+
+document.getElementById('rn-residential-proxy-stop')
+  .addEventListener('click', stopResidentialProxyService);
+
+document.addEventListener('change', () => {
+  setTimeout(() => {
+    if (rnResidentialProxyActiveDeviceId &&
+        rnResidentialProxyActiveDeviceId !== selectedDeviceId) {
+      if (window.RoarNetResidentialProxy) {
+        window.RoarNetResidentialProxy.stop();
+      }
+      rnResidentialProxyActiveDeviceId = '';
+    }
+  }, 0);
+});
 
 const { data: { session: initialSession } } = await supabase.auth.getSession();
 if (initialSession?.user) {

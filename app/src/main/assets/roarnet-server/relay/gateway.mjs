@@ -14,7 +14,9 @@ import {
 import { openTcpSession } from './tcp-engine.mjs';
 import { createGatewaySessionRuntime } from './gateway-session-runtime.mjs';
 import { createSessionBridge } from './session-bridge.mjs';
-import { createSessionBridgeAdapter } from './session-bridge-adapter.mjs';
+import { createResidentialProxyChannel } from './residential-proxy-channel.mjs';
+// ROARNET_RESIDENTIAL_CHANNEL_GATEWAY_V1
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +47,17 @@ const devices = new Map();
 const deviceAssignments = new Map();
 const deviceBridgeTokens = new Map();
 const buyerBridgeTokens = new Map();
+const residentialProxyChannel = createResidentialProxyChannel({
+  ttlMs: 10 * 60 * 1000,
+  leaseMs: 15 * 1000,
+  maxChannels: 128,
+  maxQueueBytes: 1024 * 1024,
+  maxChunkBytes: 64 * 1024,
+  maxRecords: 4096
+});
+const residentialProxySessions = new Map();
+// END ROARNET_RESIDENTIAL_CHANNEL_GATEWAY_V1
+
 
 // Per-source request limits. Health endpoints are intentionally exempt.
 const rateLimits = new Map();
@@ -515,19 +528,6 @@ const sessionBridge = createSessionBridge({
   resolveSession: resolveTrustedSession
 });
 
-const sessionBridgeAdapter = createSessionBridgeAdapter({
-  bridge: sessionBridge,
-  runtime: sessionRuntime,
-  resolveAssignment: resolveTrustedSession,
-  isConsentActive: async (deviceId, sessionId) => {
-    const context = await resolveTrustedSession(sessionId);
-    return Boolean(
-      context &&
-      context.deviceId === deviceId &&
-      context.consentActive === true
-    );
-  }
-});
 
 
 async function recordRoarNetSecurityEvent(event) {
@@ -681,7 +681,9 @@ const server = http.createServer(async (req, res) => {
       'CLOSING',
       'COMPLETED',
       'FAILED',
-      'REJECTED'
+      'REJECTED',
+      'CANCELLED',
+      'EXPIRED'
     ];
 
     if (!allowedTargets.includes(targetStatus)) {
@@ -771,6 +773,210 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+
+
+  // ROARNET_RESIDENTIAL_PROXY_CUSTOMER_CHANNEL_API_V1
+  const residentialCustomerChannelMatch = url.pathname.match(
+    /^\/customer\/residential-proxy\/sessions\/([0-9a-f-]{36})\/(send|receive|ack|status)$/i
+  );
+
+  if (req.method === 'POST' && residentialCustomerChannelMatch) {
+    const sessionId = residentialCustomerChannelMatch[1];
+    const operation = residentialCustomerChannelMatch[2].toLowerCase();
+    const customerToken = bearer(req);
+
+    if (!customerToken) {
+      return reply(res, 401, {
+        success: false,
+        error: 'CUSTOMER_AUTHENTICATION_REQUIRED'
+      });
+    }
+
+    let data = {};
+    if (operation !== 'status') {
+      try {
+        data = await readJson(req);
+      } catch (error) {
+        return reply(
+          res,
+          error.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400,
+          {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_CUSTOMER_PAYLOAD'
+          }
+        );
+      }
+    }
+
+    try {
+      // Core verifies the customer token and session ownership.
+      const accessUrl = new URL(
+        `/api/residential-proxy/customer/sessions/${sessionId}`,
+        CORE_URL
+      );
+
+      const accessResponse = await fetch(accessUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${customerToken}`
+        },
+        signal: AbortSignal.timeout(10000)
+      });
+
+      let access;
+      try {
+        access = await accessResponse.json();
+      } catch {
+        throw new Error('INVALID_CORE_CUSTOMER_ACCESS_RESPONSE');
+      }
+
+      if (!accessResponse.ok ||
+          access.success !== true ||
+          access.session?.sessionId !== sessionId) {
+        return reply(res, accessResponse.status || 403, {
+          success: false,
+          error: access.error || 'RESIDENTIAL_CUSTOMER_ACCESS_DENIED'
+        });
+      }
+
+      if (access.authorized !== true) {
+        const inactiveSession = residentialProxySessions.get(sessionId);
+
+        if (inactiveSession) {
+          inactiveSession.status = String(
+            access.session.status || 'CANCELLED'
+          ).toUpperCase();
+
+          residentialProxyChannel.close(
+            sessionId,
+            'CORE_SESSION_NOT_AUTHORIZED'
+          );
+          residentialProxySessions.delete(sessionId);
+        }
+
+        return reply(res, 410, {
+          success: false,
+          error: 'RESIDENTIAL_SESSION_NOT_ACTIVE',
+          status: String(access.session.status || 'CANCELLED').toUpperCase()
+        });
+      }
+
+      const session = residentialProxySessions.get(sessionId);
+
+      if (!session ||
+          !session.customerId ||
+          !session.customerToken ||
+          !session.deviceId) {
+        return reply(res, 404, {
+          success: false,
+          error: 'RESIDENTIAL_CHANNEL_NOT_AVAILABLE'
+        });
+      }
+
+      if (!['AUTHORIZED', 'CONNECTING', 'ACTIVE'].includes(session.status) ||
+          Date.now() >= session.expiresAt) {
+        return reply(res, 410, {
+          success: false,
+          error: 'RESIDENTIAL_SESSION_NOT_ACTIVE'
+        });
+      }
+
+      const identity = session.customerId;
+      const channelToken = session.customerToken;
+      let result;
+
+      if (operation === 'status') {
+        result = residentialProxyChannel.report(sessionId);
+
+        return reply(res, 200, {
+          success: true,
+          session: {
+            sessionId,
+            status: session.status,
+            expiresAt: session.expiresAt
+          },
+          traffic: result
+        });
+      }
+
+      if (operation === 'send') {
+        if (typeof data.chunkId !== 'string' ||
+            typeof data.data !== 'string') {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_SEND_PAYLOAD'
+          });
+        }
+
+        result = residentialProxyChannel.enqueue(
+          sessionId,
+          'toDevice',
+          data.chunkId,
+          data.data,
+          identity,
+          channelToken
+        );
+      } else if (operation === 'receive') {
+        const maxItems = Number(data.maxItems ?? 8);
+
+        if (!Number.isInteger(maxItems) ||
+            maxItems < 1 || maxItems > 8) {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_RECEIVE_LIMIT'
+          });
+        }
+
+        result = residentialProxyChannel.claim(
+          sessionId,
+          'customer',
+          identity,
+          channelToken,
+          maxItems
+        );
+      } else {
+        if (typeof data.chunkId !== 'string' ||
+            typeof data.leaseId !== 'string') {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_ACK_PAYLOAD'
+          });
+        }
+
+        result = residentialProxyChannel.acknowledge(
+          sessionId,
+          'customer',
+          data.chunkId,
+          data.leaseId,
+          identity,
+          channelToken
+        );
+      }
+
+      return reply(res, 200, {
+        success: true,
+        operation,
+        result,
+        trafficForwarding: false
+      });
+
+    } catch (error) {
+      const message = String(error?.message || '');
+
+      const status =
+        message.includes('BACKPRESSURE') ? 429 :
+        message.includes('NOT_FOUND') ? 404 :
+        message.includes('EXPIRED') ? 410 :
+        message.includes('AUTH') ? 403 : 409;
+
+      return reply(res, status, {
+        success: false,
+        error: message.slice(0, 100) ||
+          'RESIDENTIAL_CUSTOMER_CHANNEL_FAILED'
+      });
+    }
+  }
+  // END ROARNET_RESIDENTIAL_PROXY_CUSTOMER_CHANNEL_API_V1
 
   // ROARNET_BUYER_BRIDGE_API_V1
   const buyerBridgeMatch = url.pathname.match(
@@ -910,6 +1116,11 @@ const server = http.createServer(async (req, res) => {
 
   const agentRoutes = [
     '/agent/heartbeat',
+    '/agent/residential-proxy/next',
+    '/agent/residential-proxy/send',
+    '/agent/residential-proxy/receive',
+    '/agent/residential-proxy/ack',
+    '/agent/residential-proxy/lifecycle',
     '/agent/next',
     '/agent/session/open',
     '/agent/session/activate',
@@ -938,6 +1149,542 @@ const server = http.createServer(async (req, res) => {
 
   const authorization = await authenticate(req, res, String(data.deviceId || ''));
   if (!authorization) return;
+
+
+
+  // ROARNET_RESIDENTIAL_PROXY_LIFECYCLE_BRIDGE_V1
+  if (req.method === 'POST' &&
+      url.pathname === '/agent/residential-proxy/lifecycle') {
+    const sessionId = String(data.sessionId || '');
+    const deviceId = String(data.deviceId || '');
+    const target = String(data.targetStatus || '').toUpperCase();
+    const session = residentialProxySessions.get(sessionId);
+
+    if (!UUID.test(sessionId) ||
+        !UUID.test(deviceId) ||
+        !session ||
+        session.deviceId !== deviceId ||
+        authorization.accepted !== true) {
+      return reply(res, 403, {
+        success: false,
+        error: 'RESIDENTIAL_LIFECYCLE_AUTH_REQUIRED'
+      });
+    }
+
+    const allowed = {
+      AUTHORIZED: ['CONNECTING', 'FAILED', 'CANCELLED', 'EXPIRED'],
+      CONNECTING: ['ACTIVE', 'FAILED', 'CANCELLED', 'EXPIRED'],
+      ACTIVE: ['CLOSING', 'FAILED', 'CANCELLED', 'EXPIRED'],
+      CLOSING: ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED']
+    };
+
+    if (!(allowed[session.status] || []).includes(target)) {
+      return reply(res, 409, {
+        success: false,
+        error: 'RESIDENTIAL_LIFECYCLE_TRANSITION_CONFLICT',
+        currentStatus: session.status
+      });
+    }
+
+    if (target === 'ACTIVE' && data.connected !== true) {
+      return reply(res, 400, {
+        success: false,
+        error: 'TCP_CONNECTION_CONFIRMATION_REQUIRED'
+      });
+    }
+
+    let report = null;
+
+    if (target === 'COMPLETED') {
+      try {
+        report = residentialProxyChannel.report(sessionId);
+      } catch {
+        return reply(res, 409, {
+          success: false,
+          error: 'RESIDENTIAL_CHANNEL_REPORT_UNAVAILABLE'
+        });
+      }
+
+      if (report.pendingBytes !== 0) {
+        return reply(res, 409, {
+          success: false,
+          error: 'RESIDENTIAL_UNACKNOWLEDGED_DATA_REMAINS',
+          pendingBytes: report.pendingBytes
+        });
+      }
+    }
+
+    const coreBody = {
+      gatewayId: GATEWAY_ID,
+      targetStatus: target
+    };
+
+    if (target === 'ACTIVE') coreBody.connected = true;
+
+    if (target === 'FAILED') {
+      const code = String(data.failureCode || 'TCP_SESSION_FAILED')
+        .toUpperCase();
+
+      if (!/^[A-Z0-9_-]{3,64}$/.test(code)) {
+        return reply(res, 400, {
+          success: false,
+          error: 'INVALID_RESIDENTIAL_FAILURE_CODE'
+        });
+      }
+
+      coreBody.failureCode = code;
+    }
+
+    if (target === 'COMPLETED') {
+      coreBody.reportHash = report.reportHash;
+      coreBody.bytesUp = report.bytesUp;
+      coreBody.bytesDown = report.bytesDown;
+    }
+
+    try {
+      const response = await fetch(
+        new URL(
+          `/api/residential-proxy/gateway/sessions/${sessionId}/transition`,
+          CORE_URL
+        ),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${RELAY_GATEWAY_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(coreBody),
+          signal: AbortSignal.timeout(12000)
+        }
+      );
+
+      let result = {};
+      try { result = await response.json(); } catch {}
+
+      // Core marks an expired session terminal and responds 409.
+      if (target === 'EXPIRED' &&
+          result.error === 'RESIDENTIAL_SESSION_EXPIRED' &&
+          result.status === 'EXPIRED') {
+        session.status = 'EXPIRED';
+        residentialProxyChannel.close(sessionId, 'EXPIRED');
+        residentialProxySessions.delete(sessionId);
+
+        return reply(res, 200, {
+          success: true,
+          sessionId,
+          status: 'EXPIRED'
+        });
+      }
+
+      if (!response.ok || result.success !== true) {
+        const currentStatus = String(
+          result.currentStatus || session.status
+        ).toUpperCase();
+
+        if ([
+          'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED'
+        ].includes(currentStatus)) {
+          session.status = currentStatus;
+          residentialProxyChannel.close(sessionId, currentStatus);
+          residentialProxySessions.delete(sessionId);
+
+          return reply(res, 200, {
+            success: true,
+            sessionId,
+            status: currentStatus,
+            idempotent: true,
+            terminalConflict: true
+          });
+        }
+
+        return reply(res, response.status || 502, {
+          success: false,
+          error: result.error || 'CORE_LIFECYCLE_TRANSITION_FAILED',
+          currentStatus
+        });
+      }
+
+      session.status = target;
+
+      if (['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(target)) {
+        residentialProxyChannel.close(sessionId, target);
+        residentialProxySessions.delete(sessionId);
+      }
+
+      return reply(res, 200, {
+        success: true,
+        sessionId,
+        previousStatus: result.previousStatus,
+        status: target,
+        traffic: report ? {
+          bytesUp: report.bytesUp,
+          bytesDown: report.bytesDown,
+          acknowledgedChunks: report.acknowledgedChunks,
+          reportHash: report.reportHash
+        } : undefined
+      });
+
+    } catch (error) {
+      console.error(
+        '[ResidentialProxy] Lifecycle bridge failed:',
+        String(error?.message || error)
+      );
+
+      return reply(res, 502, {
+        success: false,
+        error: 'RESIDENTIAL_LIFECYCLE_BRIDGE_UNAVAILABLE'
+      });
+    }
+  }
+  // END ROARNET_RESIDENTIAL_PROXY_LIFECYCLE_BRIDGE_V1
+
+
+  // ROARNET_RESIDENTIAL_AGENT_CHANNEL_ROUTES_V1
+  const residentialAgentMatch = url.pathname.match(
+    /^\/agent\/residential-proxy\/(send|receive|ack)$/
+  );
+
+  if (req.method === 'POST' && residentialAgentMatch) {
+    const operation = residentialAgentMatch[1];
+    const sessionId = String(data.sessionId || '');
+    const deviceId = String(data.deviceId || '');
+    const channelToken = String(
+      req.headers['x-roarnet-residential-channel-token'] || ''
+    );
+
+    const session = residentialProxySessions.get(sessionId);
+
+    if (!UUID.test(sessionId) ||
+        !UUID.test(deviceId) ||
+        !session ||
+        session.deviceId !== deviceId ||
+        !channelToken ||
+        !['AUTHORIZED', 'ACTIVE'].includes(session.status)) {
+      return reply(res, 403, {
+        success: false,
+        error: 'RESIDENTIAL_AGENT_SESSION_AUTH_REQUIRED'
+      });
+    }
+
+    if (Date.now() >= session.expiresAt) {
+      session.status = 'EXPIRED';
+      residentialProxyChannel.close(sessionId, 'SESSION_EXPIRED');
+      residentialProxySessions.delete(sessionId);
+      return reply(res, 410, {
+        success: false,
+        error: 'RESIDENTIAL_SESSION_EXPIRED'
+      });
+    }
+
+    try {
+      // Revalidate the authoritative Core session before every channel operation.
+      let coreAccessResponse;
+
+      try {
+        coreAccessResponse = await fetch(
+          new URL(
+            `/api/residential-proxy/customer/sessions/${sessionId}`,
+            CORE_URL
+          ),
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${session.customerToken}`
+            },
+            signal: AbortSignal.timeout(10000)
+          }
+        );
+      } catch {
+        return reply(res, 503, {
+          success: false,
+          error: 'RESIDENTIAL_CORE_ACCESS_UNAVAILABLE'
+        });
+      }
+
+      let coreAccess;
+
+      try {
+        coreAccess = await coreAccessResponse.json();
+      } catch {
+        return reply(res, 503, {
+          success: false,
+          error: 'INVALID_RESIDENTIAL_CORE_ACCESS_RESPONSE'
+        });
+      }
+
+      if (!coreAccessResponse.ok ||
+          coreAccess.success !== true ||
+          coreAccess.session?.sessionId !== sessionId) {
+        return reply(res, 503, {
+          success: false,
+          error: 'RESIDENTIAL_CORE_ACCESS_UNAVAILABLE'
+        });
+      }
+
+      if (coreAccess.authorized !== true) {
+        session.status = String(
+          coreAccess.session.status || 'CANCELLED'
+        ).toUpperCase();
+
+        residentialProxyChannel.close(
+          sessionId,
+          'CORE_SESSION_NOT_AUTHORIZED'
+        );
+        residentialProxySessions.delete(sessionId);
+
+        return reply(res, 410, {
+          success: false,
+          error: 'RESIDENTIAL_SESSION_NOT_ACTIVE',
+          status: session.status
+        });
+      }
+
+      let result;
+
+      if (operation === 'send') {
+        if (typeof data.chunkId !== 'string' ||
+            typeof data.data !== 'string') {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_SEND_PAYLOAD'
+          });
+        }
+
+        result = residentialProxyChannel.enqueue(
+          sessionId,
+          'toBuyer',
+          data.chunkId,
+          data.data,
+          deviceId,
+          channelToken
+        );
+      } else if (operation === 'receive') {
+        const maxItems = Number(data.maxItems ?? 8);
+
+        if (!Number.isInteger(maxItems) ||
+            maxItems < 1 || maxItems > 8) {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_RECEIVE_LIMIT'
+          });
+        }
+
+        result = residentialProxyChannel.claim(
+          sessionId,
+          'device',
+          deviceId,
+          channelToken,
+          maxItems
+        );
+      } else {
+        if (typeof data.chunkId !== 'string' ||
+            typeof data.leaseId !== 'string') {
+          return reply(res, 400, {
+            success: false,
+            error: 'INVALID_RESIDENTIAL_ACK_PAYLOAD'
+          });
+        }
+
+        result = residentialProxyChannel.acknowledge(
+          sessionId,
+          'device',
+          data.chunkId,
+          data.leaseId,
+          deviceId,
+          channelToken
+        );
+      }
+
+      return reply(res, 200, {
+        success: true,
+        operation,
+        result,
+        trafficForwarding: false
+      });
+    } catch (error) {
+      const message = String(error?.message || '');
+
+      const status =
+        message.includes('BACKPRESSURE') ? 429 :
+        message.includes('NOT_FOUND') ? 404 :
+        message.includes('EXPIRED') ? 410 :
+        message.includes('AUTH') ? 403 : 409;
+
+      return reply(res, status, {
+        success: false,
+        error: message.slice(0, 100) || 'RESIDENTIAL_CHANNEL_OPERATION_FAILED'
+      });
+    }
+  }
+  // END ROARNET_RESIDENTIAL_AGENT_CHANNEL_ROUTES_V1
+
+  // ROARNET_RESIDENTIAL_PROXY_ASSIGNMENT_BRIDGE_V1
+  if (url.pathname === '/agent/residential-proxy/next') {
+    const deviceId = String(data.deviceId || '');
+    const participantToken = bearer(req);
+
+    if (!UUID.test(deviceId) ||
+        !participantToken ||
+        authorization.accepted !== true) {
+      return reply(res, 403, {
+        success: false,
+        error: 'RESIDENTIAL_DEVICE_AUTH_REQUIRED'
+      });
+    }
+
+    if (RELAY_GATEWAY_TOKEN.length < 32 ||
+        GATEWAY_ID.length < 3) {
+      return reply(res, 503, {
+        success: false,
+        error: 'GATEWAY_CORE_CREDENTIALS_NOT_CONFIGURED'
+      });
+    }
+
+    try {
+      // Verify the separate Residential Proxy consent.
+      const consentUrl = new URL(
+        '/api/participant/device/residential-proxy-consent',
+        CORE_URL
+      );
+      consentUrl.searchParams.set('deviceId', deviceId);
+
+      const consentResponse = await fetch(consentUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${participantToken}`
+        },
+        signal: AbortSignal.timeout(10000)
+      });
+
+      let consent;
+      try {
+        consent = await consentResponse.json();
+      } catch {
+        throw new Error('INVALID_RESIDENTIAL_CONSENT_RESPONSE');
+      }
+
+      if (!consentResponse.ok ||
+          consent.accepted !== true ||
+          consent.deviceId !== deviceId ||
+          consent.service !== 'residential_proxy' ||
+          consent.disclosureVersion !== 'roarnet-residential-proxy-v1') {
+        return reply(res, 403, {
+          success: false,
+          error: 'RESIDENTIAL_PROXY_CONSENT_REQUIRED',
+          assignment: null
+        });
+      }
+
+      // Ask Core for an independently authorized assignment.
+      const coreResponse = await fetch(
+        new URL('/api/residential-proxy/gateway/next', CORE_URL),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${RELAY_GATEWAY_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            gatewayId: GATEWAY_ID,
+            deviceId
+          }),
+          signal: AbortSignal.timeout(10000)
+        }
+      );
+
+      let result;
+      try {
+        result = await coreResponse.json();
+      } catch {
+        throw new Error('INVALID_RESIDENTIAL_CORE_RESPONSE');
+      }
+
+      if (!coreResponse.ok || result.success !== true) {
+        return reply(res, coreResponse.status || 502, {
+          success: false,
+          error: result.error || 'RESIDENTIAL_ASSIGNMENT_FAILED',
+          assignment: null
+        });
+      }
+
+      const source = result.assignment;
+
+      if (!source) {
+        return reply(res, 200, {
+          success: true,
+          assignment: null,
+          reason: result.reason || 'NO_ELIGIBLE_REQUEST',
+          trafficForwarding: false
+        });
+      }
+
+      // Expose only the fields required by the participant device.
+      const assignment = {
+        sessionId: source.sessionId,
+        requestId: source.requestId,
+        deviceId: source.deviceId,
+        destinationHost: source.destinationHost,
+        destinationPort: source.destinationPort,
+        protocol: source.protocol,
+        expiresAt: source.expiresAt,
+        status: result.status || 'AUTHORIZED'
+      };
+
+      if (assignment.deviceId !== deviceId ||
+          !assignment.sessionId ||
+          !assignment.destinationHost ||
+          !Number.isInteger(assignment.destinationPort) ||
+          assignment.status !== 'AUTHORIZED' ||
+          !source.customerId) {
+        throw new Error('INVALID_RESIDENTIAL_ASSIGNMENT');
+      }
+
+      // Create a dedicated channel for this authorized Residential session.
+      const channelState = residentialProxyChannel.create({
+        sessionId: assignment.sessionId,
+        customerId: String(source.customerId),
+        deviceId,
+        authorized: true
+      });
+
+      residentialProxySessions.set(assignment.sessionId, {
+        sessionId: assignment.sessionId,
+        customerId: String(source.customerId),
+        deviceId,
+        customerToken: channelState.customerToken,
+        deviceToken: channelState.deviceToken,
+        expiresAt: channelState.expiresAt,
+        destinationHost: assignment.destinationHost,
+        destinationPort: assignment.destinationPort,
+        status: 'AUTHORIZED'
+      });
+
+      // The participant receives only its device-side channel credential.
+      // Use one numeric expiry source for Gateway and Android.
+      assignment.expiresAt = channelState.expiresAt;
+      assignment.deviceChannelToken = channelState.deviceToken;
+
+      return reply(res, 200, {
+        success: true,
+        assignment,
+        trafficForwarding: false
+      });
+
+    } catch (error) {
+      console.error(
+        '[ResidentialProxy] Assignment bridge failed:',
+        String(error?.message || error)
+      );
+
+      return reply(res, 502, {
+        success: false,
+        error: 'RESIDENTIAL_ASSIGNMENT_BRIDGE_UNAVAILABLE',
+        assignment: null,
+        trafficForwarding: false
+      });
+    }
+  }
+  // END ROARNET_RESIDENTIAL_PROXY_ASSIGNMENT_BRIDGE_V1
 
   if (url.pathname === '/agent/heartbeat') {
     return reply(res, 200, {

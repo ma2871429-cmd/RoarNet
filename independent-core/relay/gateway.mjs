@@ -336,6 +336,7 @@ const server = http.createServer(async (req, res) => {
   const agentRoutes = [
     '/agent/heartbeat',
     '/agent/next',
+    '/agent/residential-proxy/next',
     '/agent/session/open',
     '/agent/session/send',
     '/agent/session/receive',
@@ -370,6 +371,72 @@ const server = http.createServer(async (req, res) => {
       activeSessions: sessionRuntime.counts.activeSessions
     });
   }
+
+
+  // ROARNET_RESIDENTIAL_PROXY_AGENT_NEXT_V1
+  if (url.pathname === '/agent/residential-proxy/next') {
+    if (RELAY_GATEWAY_TOKEN.length < 32 || GATEWAY_ID.length < 3) {
+      return reply(res, 503, {
+        error: 'GATEWAY_CORE_CREDENTIALS_NOT_CONFIGURED',
+        trafficForwarding: false
+      });
+    }
+
+    try {
+      const coreResponse = await fetch(
+        new URL('/api/residential-proxy/gateway/next', CORE_URL),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${RELAY_GATEWAY_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            gatewayId: GATEWAY_ID,
+            deviceId: data.deviceId
+          }),
+          signal: AbortSignal.timeout(10000)
+        }
+      );
+
+      let coreData;
+      try {
+        coreData = await coreResponse.json();
+      } catch {
+        return reply(res, 502, {
+          error: 'INVALID_RESIDENTIAL_PROXY_CORE_RESPONSE',
+          trafficForwarding: false
+        });
+      }
+
+      if (!coreResponse.ok || coreData.success !== true) {
+        return reply(res, coreResponse.status, {
+          ...coreData,
+          ok: false,
+          deviceId: data.deviceId,
+          gatewayId: GATEWAY_ID,
+          trafficForwarding: false
+        });
+      }
+
+      return reply(res, 200, {
+        success: true,
+        ok: true,
+        deviceId: data.deviceId,
+        gatewayId: GATEWAY_ID,
+        assignment: coreData.assignment || null,
+        reason: coreData.reason || null,
+        status: coreData.status || null,
+        trafficForwarding: false
+      });
+    } catch {
+      return reply(res, 502, {
+        error: 'RESIDENTIAL_PROXY_CORE_UNAVAILABLE',
+        trafficForwarding: false
+      });
+    }
+  }
+  // END ROARNET_RESIDENTIAL_PROXY_AGENT_NEXT_V1
 
   if (url.pathname.startsWith('/agent/session/')) {
     const sessionId = String(data.sessionId || '');

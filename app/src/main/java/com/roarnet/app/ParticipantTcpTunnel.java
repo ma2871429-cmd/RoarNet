@@ -41,7 +41,7 @@ public final class ParticipantTcpTunnel {
     private static volatile long lastTrafficPersistAt = 0L;
 
     private static final String[] BUILTIN_PROVIDERS = {
-        "earn_fm", "unknown"
+        "earn_fm", "unknown", "residential_proxy"
     };
 
     private static String normalizeProviderId(String providerId) {
